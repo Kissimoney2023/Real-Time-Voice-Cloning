@@ -1,0 +1,86 @@
+diff --git a/electron/lib/ollama.js b/electron/lib/ollama.js
+index c3d6435..2da3f22 100644
+--- a/electron/lib/ollama.js
++++ b/electron/lib/ollama.js
+@@ -29,12 +29,16 @@ async function request(path, body, timeoutMs = REQUEST_TIMEOUT_MS) {
+     return data;
+ }
+ 
+-// Embedding models cannot write text, so they are left out of the list.
++// Cloud models run on Ollama's servers, so the prompt leaves this computer.
++const isCloud = (m) => Boolean(m.remote_host) || /[:-]cloud$/i.test(m.name);
++
++// Embedding models cannot write text, so they are left out. Local models come first.
+ async function listModels() {
+     const { models = [] } = await request('/api/tags', null, 5000);
+     return models
+         .filter((m) => (m.capabilities ? m.capabilities.includes('completion') : !/embed/i.test(m.name)))
+-        .map((m) => m.name);
++        .map((m) => ({ name: m.name, cloud: isCloud(m) }))
++        .sort((a, b) => a.cloud - b.cloud);
+ }
+ 
+ // Reasoning models may wrap their thinking in <think> tags; drop it.
+diff --git a/src/components/ImageStudio.js b/src/components/ImageStudio.js
+index b13289b..b4f5098 100644
+--- a/src/components/ImageStudio.js
++++ b/src/components/ImageStudio.js
+@@ -286,8 +286,8 @@ export function ImageStudio() {
+             if (!res.ok) return showStatus(res.error);
+             if (!res.value.length) return showStatus(t('image.ollamaNoModels'));
+             const chosen = modelSelect.value || localStorage.getItem('ollama_model');
+-            modelSelect.replaceChildren(...res.value.map(name => new Option(name, name)));
+-            modelSelect.value = res.value.includes(chosen) ? chosen : res.value[0];
++            modelSelect.replaceChildren(...res.value.map(m => new Option(m.cloud ? `${m.name} (${t('image.ollamaCloud')})` : m.name, m.name)));
++            modelSelect.value = res.value.some(m => m.name === chosen) ? chosen : res.value[0].name;
+             modelSelect.classList.remove('hidden');
+             return true;
+         };
+diff --git a/src/lib/i18n.js b/src/lib/i18n.js
+index 9ce657b..e3416ef 100644
+--- a/src/lib/i18n.js
++++ b/src/lib/i18n.js
+@@ -136,6 +136,7 @@ const translations = {
+         'image.ollamaWorking': 'Improving...',
+         'image.ollamaUndo': 'Undo',
+         'image.ollamaModel': 'Ollama model',
++        'image.ollamaCloud': 'cloud',
+         'image.ollamaEmpty': 'Type a prompt first.',
+         'image.ollamaNoModels': 'Ollama has no text models installed.',
+         'image.basePromptPlaceholder': 'Enter base prompt...',
+@@ -370,6 +371,7 @@ const translations = {
+         'image.ollamaWorking': '优化中...',
+         'image.ollamaUndo': '撤销',
+         'image.ollamaModel': 'Ollama 模型',
++        'image.ollamaCloud': '云端',
+         'image.ollamaEmpty': '请先输入提示词。',
+         'image.ollamaNoModels': 'Ollama 中没有已安装的文本模型。',
+         'image.basePromptPlaceholder': '输入基础提示词...',
+@@ -604,6 +606,7 @@ const translations = {
+         'image.ollamaWorking': '다듬는 중...',
+         'image.ollamaUndo': '실행 취소',
+         'image.ollamaModel': 'Ollama 모델',
++        'image.ollamaCloud': '클라우드',
+         'image.ollamaEmpty': '먼저 프롬프트를 입력하세요.',
+         'image.ollamaNoModels': 'Ollama에 설치된 텍스트 모델이 없습니다.',
+         'image.basePromptPlaceholder': '기본 프롬프트 입력...',
+diff --git a/tests/ollama.test.js b/tests/ollama.test.js
+index 6578d8c..936097f 100644
+--- a/tests/ollama.test.js
++++ b/tests/ollama.test.js
+@@ -19,7 +19,14 @@ async function withServer(handler, run) {
+ test('listModels leaves out embedding models', () => withServer((req, res) => {
+     res.end(JSON.stringify({ models: [{ name: 'llama3.2:3b' }, { name: 'nomic-embed-text' }, { name: 'x', capabilities: ['embedding'] }] }));
+ }, async () => {
+-    assert.deepStrictEqual(await listModels(), ['llama3.2:3b']);
++    assert.deepStrictEqual(await listModels(), [{ name: 'llama3.2:3b', cloud: false }]);
++}));
++
++test('listModels puts local models before cloud ones', () => withServer((req, res) => {
++    res.end(JSON.stringify({ models: [{ name: 'kimi-k2.6:cloud' }, { name: 'gpt-oss:120b-cloud' }, { name: 'r', remote_host: 'https://ollama.com' }, { name: 'llama3.2:3b' }] }));
++}, async () => {
++    assert.deepStrictEqual((await listModels()).map((m) => [m.name, m.cloud]),
++        [['llama3.2:3b', false], ['kimi-k2.6:cloud', true], ['gpt-oss:120b-cloud', true], ['r', true]]);
+ }));
+ 
+ test('improvePrompt sends the idea and unloads the model afterwards', () => {
