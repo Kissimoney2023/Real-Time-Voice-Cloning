@@ -1,0 +1,306 @@
+diff --git a/electron/lib/ollama.js b/electron/lib/ollama.js
+new file mode 100644
+index 0000000..c3d6435
+--- /dev/null
++++ b/electron/lib/ollama.js
+@@ -0,0 +1,74 @@
++// Prompt rewriting with a locally running Ollama text model.
++const DEFAULT_URL = 'http://127.0.0.1:11434';
++const REQUEST_TIMEOUT_MS = 180000;
++
++const SYSTEM_PROMPT = [
++    'You rewrite short ideas into prompts for a text-to-image model.',
++    'Keep the subject and intent of the idea. Add concrete detail about setting, lighting, composition and style.',
++    'Use at most 60 words, as one paragraph.',
++    'Reply with the prompt only: no preamble, no quotes, no explanation.',
++].join(' ');
++
++const baseUrl = () => (process.env.OLLAMA_URL || DEFAULT_URL).replace(/\/+$/, '');
++
++async function request(path, body, timeoutMs = REQUEST_TIMEOUT_MS) {
++    let res;
++    try {
++        res = await fetch(baseUrl() + path, {
++            method: body ? 'POST' : 'GET',
++            headers: body ? { 'Content-Type': 'application/json' } : undefined,
++            body: body ? JSON.stringify(body) : undefined,
++            signal: AbortSignal.timeout(timeoutMs),
++        });
++    } catch (err) {
++        if (err.name === 'TimeoutError') throw new Error('Ollama took too long to reply.');
++        throw new Error(`Cannot reach Ollama at ${baseUrl()}. Is it running?`);
++    }
++    const data = await res.json().catch(() => ({}));
++    if (!res.ok) throw new Error(data.error || `Ollama returned HTTP ${res.status}`);
++    return data;
++}
++
++// Embedding models cannot write text, so they are left out of the list.
++async function listModels() {
++    const { models = [] } = await request('/api/tags', null, 5000);
++    return models
++        .filter((m) => (m.capabilities ? m.capabilities.includes('completion') : !/embed/i.test(m.name)))
++        .map((m) => m.name);
++}
++
++// Reasoning models may wrap their thinking in <think> tags; drop it.
++function cleanReply(text) {
++    return String(text || '')
++        .replace(/<think>[\s\S]*?<\/think>/gi, '')
++        .trim()
++        .replace(/^["“]([\s\S]*)["”]$/, '$1')
++        .trim();
++}
++
++async function improvePrompt({ model, prompt } = {}) {
++    if (!model) throw new Error('Choose an Ollama model first.');
++    const idea = String(prompt || '').trim();
++    if (!idea) throw new Error('Type a prompt first.');
++    // keep_alive: 0 unloads the model so its memory is free for image generation.
++    const data = await request('/api/generate', { model, system: SYSTEM_PROMPT, prompt: idea, stream: false, keep_alive: 0 });
++    const improved = cleanReply(data.response);
++    if (!improved) throw new Error('Ollama returned an empty reply. Try another model.');
++    return improved;
++}
++
++// IPC errors reach the renderer wrapped in Electron's own text, so return them as data.
++function register() {
++    const { ipcMain } = require('electron');
++    const reply = (fn) => async (_, arg) => {
++        try {
++            return { ok: true, value: await fn(arg) };
++        } catch (err) {
++            return { ok: false, error: err.message };
++        }
++    };
++    ipcMain.handle('ollama:list-models', reply(() => listModels()));
++    ipcMain.handle('ollama:improve-prompt', reply(improvePrompt));
++}
++
++module.exports = { register, listModels, improvePrompt, cleanReply };
+diff --git a/electron/main.js b/electron/main.js
+index 81292b9..565023f 100644
+--- a/electron/main.js
++++ b/electron/main.js
+@@ -2,6 +2,7 @@ const { app, BrowserWindow, shell, dialog } = require('electron');
+ const path = require('path');
+ const { register: registerLocalInference } = require('./lib/localInference');
+ const { register: registerWan2gp } = require('./lib/wan2gpProvider');
++const { register: registerOllama } = require('./lib/ollama');
+ 
+ process.on('uncaughtException', (err) => {
+     console.error('Uncaught exception:', err);
+@@ -73,6 +74,7 @@ app.whenReady().then(() => {
+     try {
+         registerLocalInference();
+         registerWan2gp();
++        registerOllama();
+     } catch (err) {
+         console.error('Failed to register local-ai/wan2gp handlers:', err);
+         dialog.showErrorBox(
+diff --git a/electron/preload.js b/electron/preload.js
+index 6d3765f..b6e9de9 100644
+--- a/electron/preload.js
++++ b/electron/preload.js
+@@ -30,6 +30,12 @@ contextBridge.exposeInMainWorld('localAI', {
+         uploadFile: (payload) => ipcRenderer.invoke('wan2gp:upload-file', payload),
+     },
+ 
++    // ── Ollama prompt helper ───────────────────────────────────────────────
++    ollama: {
++        listModels: () => ipcRenderer.invoke('ollama:list-models'),
++        improvePrompt: (params) => ipcRenderer.invoke('ollama:improve-prompt', params),
++    },
++
+     // Progress events — both engines emit on local-ai:progress
+     onProgress: (callback) => {
+         const listener = (_, data) => callback(data);
+diff --git a/src/components/ImageStudio.js b/src/components/ImageStudio.js
+index 0dc683b..b13289b 100644
+--- a/src/components/ImageStudio.js
++++ b/src/components/ImageStudio.js
+@@ -250,6 +250,76 @@ export function ImageStudio() {
+         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" class="opacity-60 text-secondary"><path d="M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.77-3.77a6 6 0 01-7.94 7.94l-6.91 6.91a2.12 2.12 0 01-3-3l6.91-6.91a6 6 0 017.94-7.94l-3.76 3.76z"/></svg>
+     `, t('common.tools'), 'tools-btn', t('image.toolsTooltip'));
+     controlsLeft.appendChild(toolsBtn);
++
++    // Ollama prompt helper (desktop app only), on its own row so the toolbar stays uncut
++    const ollamaRow = document.createElement('div');
++    ollamaRow.className = 'flex flex-wrap items-center gap-2 px-2';
++    const ollamaStatus = document.createElement('p');
++    ollamaStatus.className = 'hidden px-2 text-xs text-red-400';
++    ollamaStatus.setAttribute('role', 'status');
++    if (window.localAI?.ollama) {
++        const controlClass = 'px-3 py-2 rounded-xl border border-white/5 bg-white/5 hover:bg-white/10 text-xs font-bold text-white whitespace-nowrap disabled:opacity-50';
++        const modelSelect = document.createElement('select');
++        modelSelect.className = `${controlClass} max-w-[160px] hidden`;
++        modelSelect.setAttribute('aria-label', t('image.ollamaModel'));
++        const improveBtn = document.createElement('button');
++        improveBtn.type = 'button';
++        improveBtn.className = controlClass;
++        improveBtn.textContent = t('image.ollamaImprove');
++        const undoBtn = document.createElement('button');
++        undoBtn.type = 'button';
++        undoBtn.className = `${controlClass} hidden`;
++        undoBtn.textContent = t('image.ollamaUndo');
++        let previousPrompt = '';
++
++        const showStatus = (message) => {
++            ollamaStatus.textContent = message;
++            ollamaStatus.classList.toggle('hidden', !message);
++        };
++        const setPrompt = (value) => {
++            textarea.value = value;
++            textarea.dispatchEvent(new Event('input'));
++        };
++        // Re-read on each use, so models pulled or Ollama started later show up.
++        const loadModels = async () => {
++            const res = await window.localAI.ollama.listModels();
++            if (!res.ok) return showStatus(res.error);
++            if (!res.value.length) return showStatus(t('image.ollamaNoModels'));
++            const chosen = modelSelect.value || localStorage.getItem('ollama_model');
++            modelSelect.replaceChildren(...res.value.map(name => new Option(name, name)));
++            modelSelect.value = res.value.includes(chosen) ? chosen : res.value[0];
++            modelSelect.classList.remove('hidden');
++            return true;
++        };
++
++        modelSelect.onchange = () => localStorage.setItem('ollama_model', modelSelect.value);
++        undoBtn.onclick = () => {
++            setPrompt(previousPrompt);
++            undoBtn.classList.add('hidden');
++        };
++        improveBtn.onclick = async (e) => {
++            e.stopPropagation();
++            const idea = textarea.value.trim();
++            showStatus('');
++            if (!idea) return showStatus(t('image.ollamaEmpty'));
++            improveBtn.disabled = true;
++            improveBtn.textContent = t('image.ollamaWorking');
++            try {
++                if (await loadModels() !== true) return;
++                const res = await window.localAI.ollama.improvePrompt({ model: modelSelect.value, prompt: idea });
++                if (!res.ok) return showStatus(res.error);
++                previousPrompt = textarea.value;
++                setPrompt(res.value);
++                undoBtn.classList.remove('hidden');
++            } finally {
++                improveBtn.disabled = false;
++                improveBtn.textContent = t('image.ollamaImprove');
++            }
++        };
++
++        ollamaRow.append(improveBtn, modelSelect, undoBtn);
++        loadModels().then(() => showStatus('')); // stay quiet until the button is used
++    }
+     // Show quality button if the default model has quality/resolution options
+     const _initResolutions = getResolutionsForModel(defaultModel.id);
+     qualityBtn.style.display = _initResolutions.length > 0 ? 'flex' : 'none';
+@@ -265,6 +335,7 @@ export function ImageStudio() {
+ 
+     bottomRow.appendChild(controlsLeft);
+     bottomRow.appendChild(generateBtn);
++    if (ollamaRow.childElementCount) bar.append(ollamaRow, ollamaStatus);
+     bar.appendChild(bottomRow);
+     promptWrapper.appendChild(bar);
+     container.appendChild(promptWrapper);
+diff --git a/src/lib/i18n.js b/src/lib/i18n.js
+index d19300b..9ce657b 100644
+--- a/src/lib/i18n.js
++++ b/src/lib/i18n.js
+@@ -132,6 +132,12 @@ const translations = {
+         'image.quickTools': 'Quick Tools',
+         'image.quickStarters': 'Quick Starters',
+         'image.promptEnhancer': 'Prompt Enhancer',
++        'image.ollamaImprove': '✨ Improve prompt',
++        'image.ollamaWorking': 'Improving...',
++        'image.ollamaUndo': 'Undo',
++        'image.ollamaModel': 'Ollama model',
++        'image.ollamaEmpty': 'Type a prompt first.',
++        'image.ollamaNoModels': 'Ollama has no text models installed.',
+         'image.basePromptPlaceholder': 'Enter base prompt...',
+         'image.enhancementTags': 'Enhancement Tags',
+         'image.enhancedPrompt': 'Enhanced Prompt',
+@@ -360,6 +366,12 @@ const translations = {
+         'image.quickTools': '快速工具',
+         'image.quickStarters': '快速启动',
+         'image.promptEnhancer': '提示词增强器',
++        'image.ollamaImprove': '✨ 优化提示词',
++        'image.ollamaWorking': '优化中...',
++        'image.ollamaUndo': '撤销',
++        'image.ollamaModel': 'Ollama 模型',
++        'image.ollamaEmpty': '请先输入提示词。',
++        'image.ollamaNoModels': 'Ollama 中没有已安装的文本模型。',
+         'image.basePromptPlaceholder': '输入基础提示词...',
+         'image.enhancementTags': '增强标签',
+         'image.enhancedPrompt': '增强后的提示词',
+@@ -588,6 +600,12 @@ const translations = {
+         'image.quickTools': '빠른 도구',
+         'image.quickStarters': '빠른 시작',
+         'image.promptEnhancer': '프롬프트 개선',
++        'image.ollamaImprove': '✨ 프롬프트 다듬기',
++        'image.ollamaWorking': '다듬는 중...',
++        'image.ollamaUndo': '실행 취소',
++        'image.ollamaModel': 'Ollama 모델',
++        'image.ollamaEmpty': '먼저 프롬프트를 입력하세요.',
++        'image.ollamaNoModels': 'Ollama에 설치된 텍스트 모델이 없습니다.',
+         'image.basePromptPlaceholder': '기본 프롬프트 입력...',
+         'image.enhancementTags': '개선 태그',
+         'image.enhancedPrompt': '개선된 프롬프트',
+diff --git a/tests/ollama.test.js b/tests/ollama.test.js
+new file mode 100644
+index 0000000..6578d8c
+--- /dev/null
++++ b/tests/ollama.test.js
+@@ -0,0 +1,51 @@
++const test = require('node:test');
++const assert = require('node:assert');
++const http = require('node:http');
++const { listModels, improvePrompt, cleanReply } = require('../electron/lib/ollama');
++
++async function withServer(handler, run) {
++    const server = http.createServer(handler);
++    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
++    process.env.OLLAMA_URL = `http://127.0.0.1:${server.address().port}`;
++    try {
++        await run();
++    } finally {
++        delete process.env.OLLAMA_URL;
++        server.closeAllConnections();
++        server.close();
++    }
++}
++
++test('listModels leaves out embedding models', () => withServer((req, res) => {
++    res.end(JSON.stringify({ models: [{ name: 'llama3.2:3b' }, { name: 'nomic-embed-text' }, { name: 'x', capabilities: ['embedding'] }] }));
++}, async () => {
++    assert.deepStrictEqual(await listModels(), ['llama3.2:3b']);
++}));
++
++test('improvePrompt sends the idea and unloads the model afterwards', () => {
++    let sent;
++    return withServer((req, res) => {
++        let body = '';
++        req.on('data', (c) => { body += c; });
++        req.on('end', () => {
++            sent = JSON.parse(body);
++            res.end(JSON.stringify({ response: '<think>hmm</think>\n"A red fox in snow"' }));
++        });
++    }, async () => {
++        assert.strictEqual(await improvePrompt({ model: 'm', prompt: ' fox ' }), 'A red fox in snow');
++        assert.strictEqual(sent.prompt, 'fox');
++        assert.strictEqual(sent.keep_alive, 0);
++        assert.strictEqual(sent.stream, false);
++    });
++});
++
++test('improvePrompt passes on Ollama errors', () => withServer((req, res) => {
++    res.statusCode = 404;
++    res.end(JSON.stringify({ error: 'model not found' }));
++}, async () => {
++    await assert.rejects(improvePrompt({ model: 'm', prompt: 'fox' }), /model not found/);
++}));
++
++test('cleanReply keeps quotes inside the prompt', () => {
++    assert.strictEqual(cleanReply('a sign saying "open" at night'), 'a sign saying "open" at night');
++});
