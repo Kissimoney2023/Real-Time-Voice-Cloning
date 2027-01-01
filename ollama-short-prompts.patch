@@ -1,0 +1,86 @@
+diff --git a/electron/lib/ollama.js b/electron/lib/ollama.js
+index 2da3f22..5202fb0 100644
+--- a/electron/lib/ollama.js
++++ b/electron/lib/ollama.js
+@@ -3,11 +3,31 @@ const DEFAULT_URL = 'http://127.0.0.1:11434';
+ const REQUEST_TIMEOUT_MS = 180000;
+ 
+ const SYSTEM_PROMPT = [
+-    'You rewrite short ideas into prompts for a text-to-image model.',
+-    'Keep the subject and intent of the idea. Add concrete detail about setting, lighting, composition and style.',
+-    'Use at most 60 words, as one paragraph.',
+-    'Reply with the prompt only: no preamble, no quotes, no explanation.',
+-].join(' ');
++    'You turn a short idea into a prompt for a Stable Diffusion image model.',
++    'Reply with 15 to 30 words of short comma-separated phrases, not sentences.',
++    'Start with the idea itself. Then add only setting, lighting, camera angle and detail.',
++    'Do not add new subjects, weather or an art style the idea did not ask for.',
++    'Example idea: cat on a windowsill',
++    'Example reply: cat on a windowsill, soft morning light, sheer curtain, close-up, detailed fur, shallow depth of field',
++    'Reply with the prompt only.',
++].join('\n');
++const MAX_WORDS = 40;
++
++// Some models ignore the word limit, so drop whole phrases from the end.
++function shorten(text) {
++    const kept = [];
++    let words = 0;
++    for (const phrase of text.split(/[,;]|(?<=[.!?])\s+/)) {
++        const clean = phrase.trim().replace(/[.!?]+$/, '');
++        if (!clean) continue;
++        const count = clean.split(/\s+/).length;
++        if (words + count > MAX_WORDS) break;
++        kept.push(clean);
++        words += count;
++    }
++    // A single phrase longer than the limit is cut by words instead.
++    return kept.length ? kept.join(', ') : text.split(/\s+/).slice(0, MAX_WORDS).join(' ');
++}
+ 
+ const baseUrl = () => (process.env.OLLAMA_URL || DEFAULT_URL).replace(/\/+$/, '');
+ 
+@@ -56,7 +76,7 @@ async function improvePrompt({ model, prompt } = {}) {
+     if (!idea) throw new Error('Type a prompt first.');
+     // keep_alive: 0 unloads the model so its memory is free for image generation.
+     const data = await request('/api/generate', { model, system: SYSTEM_PROMPT, prompt: idea, stream: false, keep_alive: 0 });
+-    const improved = cleanReply(data.response);
++    const improved = shorten(cleanReply(data.response));
+     if (!improved) throw new Error('Ollama returned an empty reply. Try another model.');
+     return improved;
+ }
+@@ -75,4 +95,4 @@ function register() {
+     ipcMain.handle('ollama:improve-prompt', reply(improvePrompt));
+ }
+ 
+-module.exports = { register, listModels, improvePrompt, cleanReply };
++module.exports = { register, listModels, improvePrompt, cleanReply, shorten };
+diff --git a/tests/ollama.test.js b/tests/ollama.test.js
+index 936097f..87a660c 100644
+--- a/tests/ollama.test.js
++++ b/tests/ollama.test.js
+@@ -1,7 +1,7 @@
+ const test = require('node:test');
+ const assert = require('node:assert');
+ const http = require('node:http');
+-const { listModels, improvePrompt, cleanReply } = require('../electron/lib/ollama');
++const { listModels, improvePrompt, cleanReply, shorten } = require('../electron/lib/ollama');
+ 
+ async function withServer(handler, run) {
+     const server = http.createServer(handler);
+@@ -56,3 +56,16 @@ test('improvePrompt passes on Ollama errors', () => withServer((req, res) => {
+ test('cleanReply keeps quotes inside the prompt', () => {
+     assert.strictEqual(cleanReply('a sign saying "open" at night'), 'a sign saying "open" at night');
+ });
++
++test('shorten drops whole phrases past the word limit', () => {
++    const long = `A lone fox in a snowstorm. ${'soft cool winter light, '.repeat(20)}`;
++    const out = shorten(long);
++    assert.ok(out.startsWith('A lone fox in a snowstorm, soft cool winter light'));
++    assert.ok(out.split(/\s+/).length <= 40);
++    assert.ok(out.endsWith('light'));
++});
++
++test('shorten leaves a short prompt alone and cuts one endless phrase', () => {
++    assert.strictEqual(shorten('red fox, fresh snow, 1.5x zoom'), 'red fox, fresh snow, 1.5x zoom');
++    assert.strictEqual(shorten('fox '.repeat(60).trim()).split(' ').length, 40);
++});
